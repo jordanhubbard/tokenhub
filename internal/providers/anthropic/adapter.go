@@ -179,12 +179,14 @@ func (a *Adapter) authHeaders() map[string]string {
 
 // ForwardRaw sends raw Anthropic-format request bytes directly to /v1/messages,
 // bypassing router.Request translation. Used for the passthrough proxy endpoint.
-// Returns the response body, HTTP status code, and any error.
-func (a *Adapter) ForwardRaw(ctx context.Context, body []byte) ([]byte, int, error) {
+// Returns the response body, HTTP status code, upstream response headers, and any
+// error. Headers are returned so that callers can observe upstream cache signals
+// (anthropic-cache-control, x-cache, cf-cache-status) at the tokenhub layer.
+func (a *Adapter) ForwardRaw(ctx context.Context, body []byte) ([]byte, int, http.Header, error) {
 	url := a.baseURL + "/v1/messages"
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
 	if err != nil {
-		return nil, http.StatusInternalServerError, fmt.Errorf("create request: %w", err)
+		return nil, http.StatusInternalServerError, nil, fmt.Errorf("create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range a.authHeaders() {
@@ -192,14 +194,14 @@ func (a *Adapter) ForwardRaw(ctx context.Context, body []byte) ([]byte, int, err
 	}
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return nil, http.StatusBadGateway, fmt.Errorf("upstream: %w", err)
+		return nil, http.StatusBadGateway, nil, fmt.Errorf("upstream: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, http.StatusInternalServerError, fmt.Errorf("read response: %w", err)
+		return nil, http.StatusInternalServerError, resp.Header, fmt.Errorf("read response: %w", err)
 	}
-	return data, resp.StatusCode, nil
+	return data, resp.StatusCode, resp.Header, nil
 }
 
 // ForwardRawStream forwards raw Anthropic-format request bytes to /v1/messages

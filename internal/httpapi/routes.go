@@ -273,6 +273,7 @@ func MountRoutes(r chi.Router, d Dependencies) {
 		r.Put("/routing-config", RoutingConfigSetHandler(d))
 		r.Get("/health", HealthStatsHandler(d))
 		r.Get("/stats", StatsHandler(d))
+		r.Get("/cache-stats", CacheStatsJSONHandler(d))
 		r.Get("/logs", RequestLogsHandler(d))
 		r.Get("/audit", AuditLogsHandler(d))
 		r.Get("/rewards", RewardsHandler(d))

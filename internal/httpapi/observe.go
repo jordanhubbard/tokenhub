@@ -6,24 +6,32 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/jordanhubbard/tokenhub/internal/events"
+	"github.com/jordanhubbard/tokenhub/internal/metrics"
 	"github.com/jordanhubbard/tokenhub/internal/router"
 	"github.com/jordanhubbard/tokenhub/internal/stats"
 	"github.com/jordanhubbard/tokenhub/internal/store"
 	"github.com/jordanhubbard/tokenhub/internal/tsdb"
 )
 
-// tokenUsage holds actual token counts extracted from a provider response.
+// tokenUsage holds actual token counts and cache signals extracted from a
+// provider response body and/or response headers.
 type tokenUsage struct {
 	InputTokens  int
 	OutputTokens int
+	CacheHit     bool
+	CacheMiss    bool
+	CacheSource  string
 }
 
 // extractUsage parses token usage from a raw provider response. It supports
-// both OpenAI format (usage.prompt_tokens/completion_tokens) and Anthropic
-// format (usage.input_tokens/output_tokens).
+// both OpenAI format (usage.prompt_tokens/completion_tokens with optional
+// prompt_tokens_details.cached_tokens) and Anthropic format
+// (usage.input_tokens/output_tokens with cache_read_input_tokens /
+// cache_creation_input_tokens).
 func extractUsage(raw json.RawMessage) tokenUsage {
 	if len(raw) == 0 {
 		return tokenUsage{}
@@ -36,27 +44,120 @@ func extractUsage(raw json.RawMessage) tokenUsage {
 	}
 	// Try OpenAI format first.
 	var oai struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
+		PromptTokens        int `json:"prompt_tokens"`
+		CompletionTokens    int `json:"completion_tokens"`
+		PromptTokensDetails *struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details,omitempty"`
 	}
 	if json.Unmarshal(envelope.Usage, &oai) == nil && (oai.PromptTokens > 0 || oai.CompletionTokens > 0) {
-		return tokenUsage{
+		u := tokenUsage{
 			InputTokens:  oai.PromptTokens,
 			OutputTokens: oai.CompletionTokens,
 		}
+		// OpenAI emits prompt_tokens_details for cache-eligible models.
+		// Presence of the block is the cache signal: cached_tokens > 0
+		// means hit, cached_tokens == 0 means cache-eligible miss.
+		if oai.PromptTokensDetails != nil {
+			u.CacheSource = "openai"
+			if oai.PromptTokensDetails.CachedTokens > 0 {
+				u.CacheHit = true
+			} else {
+				u.CacheMiss = true
+			}
+		}
+		return u
 	}
 	// Try Anthropic format.
 	var ant struct {
-		InputTokens  int `json:"input_tokens"`
-		OutputTokens int `json:"output_tokens"`
+		InputTokens              int `json:"input_tokens"`
+		OutputTokens             int `json:"output_tokens"`
+		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 	}
 	if json.Unmarshal(envelope.Usage, &ant) == nil && (ant.InputTokens > 0 || ant.OutputTokens > 0) {
-		return tokenUsage{
+		u := tokenUsage{
 			InputTokens:  ant.InputTokens,
 			OutputTokens: ant.OutputTokens,
 		}
+		switch {
+		case ant.CacheReadInputTokens > 0:
+			u.CacheHit = true
+			u.CacheSource = "anthropic"
+		case ant.CacheCreationInputTokens > 0:
+			u.CacheMiss = true
+			u.CacheSource = "anthropic"
+		}
+		return u
 	}
 	return tokenUsage{}
+}
+
+// extractCacheFromHeaders inspects provider response headers for cache hints
+// not available in the JSON body. Known signals:
+//   - anthropic-cache-control: "hit"/"miss"/"partial" (Anthropic proxy/CDN)
+//   - x-cache: "Hit from cloudfront"/"Miss from cloudfront" (CloudFront/CDN)
+//   - cf-cache-status: "HIT"/"MISS" (Cloudflare)
+//   - x-nvidia-cached: "1"/"0" (NVIDIA NIM internal cache)
+//
+// Returns empty tokenUsage when no header signal is found, so callers can
+// fall back to body-derived signals.
+func extractCacheFromHeaders(hdr http.Header) tokenUsage {
+	if len(hdr) == 0 {
+		return tokenUsage{}
+	}
+	// Anthropic cache-control: explicit hit/miss/partial signal from proxy.
+	if v := hdr.Get("anthropic-cache-control"); v != "" {
+		switch strings.ToLower(v) {
+		case "hit", "partial":
+			return tokenUsage{CacheHit: true, CacheSource: "upstream_header"}
+		case "miss":
+			return tokenUsage{CacheMiss: true, CacheSource: "upstream_header"}
+		}
+	}
+	// NVIDIA NIM internal cache signal.
+	if v := hdr.Get("x-nvidia-cached"); v != "" {
+		if v == "1" {
+			return tokenUsage{CacheHit: true, CacheSource: "upstream_header"}
+		}
+		return tokenUsage{CacheMiss: true, CacheSource: "upstream_header"}
+	}
+	// CloudFront via x-cache.
+	if v := hdr.Get("x-cache"); v != "" {
+		lower := strings.ToLower(v)
+		if strings.HasPrefix(lower, "hit") {
+			return tokenUsage{CacheHit: true, CacheSource: "upstream_header"}
+		}
+		if strings.HasPrefix(lower, "miss") {
+			return tokenUsage{CacheMiss: true, CacheSource: "upstream_header"}
+		}
+	}
+	// Cloudflare cf-cache-status.
+	if v := hdr.Get("cf-cache-status"); v != "" {
+		switch strings.ToUpper(v) {
+		case "HIT", "EXPIRED", "STALE", "REVALIDATED", "UPDATING":
+			return tokenUsage{CacheHit: true, CacheSource: "upstream_header"}
+		case "MISS", "DYNAMIC":
+			return tokenUsage{CacheMiss: true, CacheSource: "upstream_header"}
+		}
+	}
+	// openai-processing-ms below 1000 ms is not a cache signal; >= 10000
+	// without cached_tokens suggests a cold start but is not actionable.
+	// We leave OpenAI body-based detection as the primary signal.
+	return tokenUsage{}
+}
+
+// mergeUsage merges body-based and header-based cache signals. Body takes
+// precedence over headers (it's the authoritative provider source). Headers
+// fill in when the body had no cache signal.
+func mergeUsage(body tokenUsage, hdr tokenUsage) tokenUsage {
+	if body.CacheHit || body.CacheMiss {
+		return body
+	}
+	if hdr.CacheHit || hdr.CacheMiss {
+		return hdr
+	}
+	return body
 }
 
 // computeActualCost calculates cost from actual token counts and per-1k rates.
@@ -119,6 +220,15 @@ type observeParams struct {
 	// Empty when no alias was applied. Recorded on the request log row so
 	// analysts can group variants under the same experiment.
 	AliasFrom string
+
+	// CacheHit / CacheMiss flag whether the upstream provider response
+	// indicated a prompt-cache hit or miss. CacheSource names the format that
+	// surfaced the signal ("anthropic", "openai", "upstream_header"). At most
+	// one of CacheHit / CacheMiss is set per request. Counters are emitted in
+	// recordObservability.
+	CacheHit    bool
+	CacheMiss   bool
+	CacheSource string
 }
 
 // recordObservability writes a completed request result to all configured
@@ -151,6 +261,17 @@ func recordObservability(d Dependencies, p observeParams) {
 			if p.OutputTokens > 0 {
 				d.Metrics.TokensTotal.WithLabelValues(p.ModelID, p.ProviderID, "output").Add(float64(p.OutputTokens))
 			}
+		}
+		// Per-alias cache hit/miss counters. The alias label is normalized
+		// through the engine to keep cardinality bounded.
+		if (p.CacheHit || p.CacheMiss) && p.CacheSource != "" {
+			aliasLabel := "_none"
+			if d.Engine != nil {
+				aliasLabel = d.Engine.NormalizeAliasLabel(p.AliasFrom)
+			} else if p.AliasFrom != "" {
+				aliasLabel = "_other"
+			}
+			d.Metrics.RecordCache(aliasLabel, p.CacheHit, p.CacheSource)
 		}
 	}
 
@@ -282,3 +403,26 @@ func recordObservability(d Dependencies, p observeParams) {
 		d.BudgetChecker.InvalidateCache(p.APIKeyID)
 	}
 }
+
+// CacheStatsJSONHandler returns per-alias cache hit/miss/rate as JSON.
+// Response format:
+//
+//	{"aliases": [{"alias":"...","source":"...","hits":N,"misses":N,"total":N,"hit_rate":F}, ...]}
+func CacheStatsJSONHandler(d Dependencies) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if d.Metrics == nil {
+			jsonError(w, "metrics not available", http.StatusServiceUnavailable)
+			return
+		}
+		rows := d.Metrics.CacheStats()
+		if rows == nil {
+			rows = []metrics.CacheStatsRow{}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"aliases": rows,
+			"total":   len(rows),
+		})
+	}
+}
+

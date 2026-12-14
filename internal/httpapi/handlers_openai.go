@@ -367,6 +367,9 @@ func ChatCompletionsHandler(d Dependencies) http.HandlerFunc {
 			OutputTokens:    usage.OutputTokens,
 			HTTPStatus:      http.StatusOK,
 			AliasFrom:       decision.AliasFrom,
+			CacheHit:        usage.CacheHit,
+			CacheMiss:       usage.CacheMiss,
+			CacheSource:     usage.CacheSource,
 		})
 		if decision.AliasFrom != "" {
 			w.Header().Set("X-Alias-From", decision.AliasFrom)

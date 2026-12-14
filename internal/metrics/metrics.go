@@ -2,10 +2,26 @@ package metrics
 
 import (
 	"net/http"
+	"sort"
+	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
+
+type CacheStatsRow struct {
+	Alias   string  `json:"alias"`
+	Source  string  `json:"source"`
+	Hits    uint64  `json:"hits"`
+	Misses  uint64  `json:"misses"`
+	Total   uint64  `json:"total"`
+	HitRate float64 `json:"hit_rate"`
+}
+
+type cacheCounts struct {
+	hits   uint64
+	misses uint64
+}
 
 type Registry struct {
 	reg *prometheus.Registry
@@ -36,12 +52,23 @@ type Registry struct {
 
 	// Heartbeat counter incremented every heartbeat interval.
 	HeartbeatTotal prometheus.Counter
+
+	// Cache hit/miss counters per alias and source for observability on
+	// upstream prompt cache efficiency (Anthropic prompt caching, OpenAI
+	// context caching, response/proxy header signals). Alias labels are bounded
+	// before recording.
+	CacheHitTotal  *prometheus.CounterVec
+	CacheMissTotal *prometheus.CounterVec
+
+	cacheMu sync.RWMutex
+	cache   map[string]cacheCounts
 }
 
 func New() *Registry {
 	reg := prometheus.NewRegistry()
 	m := &Registry{
-		reg: reg,
+		reg:   reg,
+		cache: make(map[string]cacheCounts),
 		RequestsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "tokenhub_requests_total",
 			Help: "Total requests routed through tokenhub",
@@ -99,12 +126,20 @@ func New() *Registry {
 			Name: "tokenhub_heartbeat_total",
 			Help: "Heartbeat counter incremented every heartbeat interval",
 		}),
+		CacheHitTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "tokenhub_cache_hit_total",
+			Help: "Total upstream cache hits, by alias and source",
+		}, []string{"alias", "source"}),
+		CacheMissTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "tokenhub_cache_miss_total",
+			Help: "Total upstream cache misses, by alias and source",
+		}, []string{"alias", "source"}),
 	}
 	reg.MustRegister(
 		m.RequestsTotal, m.RequestLatency, m.CostUSD, m.TokensTotal,
 		m.RateLimitedTotal, m.AdminRateLimitedTotal, m.TemporalUp, m.TemporalCircuitState, m.TemporalFallbackTotal,
 		m.ProviderHealthState, m.RequestErrorsByStatus, m.ProviderSkipsTotal,
-		m.StoreDroppedTotal, m.HeartbeatTotal,
+		m.StoreDroppedTotal, m.HeartbeatTotal, m.CacheHitTotal, m.CacheMissTotal,
 	)
 	return m
 }
@@ -112,6 +147,65 @@ func New() *Registry {
 // RecordProviderSkip implements router.SkipRecorder.
 func (m *Registry) RecordProviderSkip(providerID string, reason string) {
 	m.ProviderSkipsTotal.WithLabelValues(providerID, reason).Inc()
+}
+
+// RecordCache records one upstream prompt/context-cache hit or miss.
+func (m *Registry) RecordCache(alias string, hit bool, source string) {
+	if alias == "" {
+		alias = "_none"
+	}
+	if source == "" {
+		source = "unknown"
+	}
+	if hit {
+		m.CacheHitTotal.WithLabelValues(alias, source).Inc()
+	} else {
+		m.CacheMissTotal.WithLabelValues(alias, source).Inc()
+	}
+
+	key := alias + "\x00" + source
+	m.cacheMu.Lock()
+	c := m.cache[key]
+	if hit {
+		c.hits++
+	} else {
+		c.misses++
+	}
+	m.cache[key] = c
+	m.cacheMu.Unlock()
+}
+
+// CacheStats returns a stable snapshot of cache hit/miss counters by alias and
+// source for JSON APIs and dashboards.
+func (m *Registry) CacheStats() []CacheStatsRow {
+	m.cacheMu.RLock()
+	rows := make([]CacheStatsRow, 0, len(m.cache))
+	for key, c := range m.cache {
+		alias, source := splitCacheKey(key)
+		total := c.hits + c.misses
+		rate := 0.0
+		if total > 0 {
+			rate = float64(c.hits) / float64(total)
+		}
+		rows = append(rows, CacheStatsRow{Alias: alias, Source: source, Hits: c.hits, Misses: c.misses, Total: total, HitRate: rate})
+	}
+	m.cacheMu.RUnlock()
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Alias == rows[j].Alias {
+			return rows[i].Source < rows[j].Source
+		}
+		return rows[i].Alias < rows[j].Alias
+	})
+	return rows
+}
+
+func splitCacheKey(key string) (string, string) {
+	for i := 0; i < len(key); i++ {
+		if key[i] == 0 {
+			return key[:i], key[i+1:]
+		}
+	}
+	return key, ""
 }
 
 func (m *Registry) Handler() http.Handler {

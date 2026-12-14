@@ -82,6 +82,17 @@ func AnthropicMessagesHandler(d Dependencies) http.HandlerFunc {
 
 		reqCtx := providers.WithRequestID(r.Context(), reqID)
 
+		apiKeyID := ""
+		apiKeyName := ""
+		if rec := apikey.FromContext(r.Context()); rec != nil {
+			apiKeyID = rec.ID
+			apiKeyName = rec.Name
+		}
+		providerID := ""
+		if sender != nil {
+			providerID = sender.ID()
+		}
+
 		if peek.Stream {
 			stream, serr := sender.ForwardRawStream(reqCtx, body)
 			if serr != nil {
@@ -90,6 +101,22 @@ func AnthropicMessagesHandler(d Dependencies) http.HandlerFunc {
 					slog.String("model", peek.Model),
 					slog.String("error", serr.Error()),
 				)
+				latencyMs := time.Since(start).Milliseconds()
+				recordObservability(d, observeParams{
+					Ctx:        r.Context(),
+					ModelID:    resolvedModel,
+					ProviderID: providerID,
+					Mode:       "passthrough",
+					LatencyMs:  latencyMs,
+					Success:    false,
+					ErrorClass: "stream_error",
+					ErrorMsg:   serr.Error(),
+					RequestID:  reqID,
+					APIKeyID:   apiKeyID,
+					APIKeyName: apiKeyName,
+					HTTPStatus: http.StatusBadGateway,
+					AliasFrom:  aliasFrom,
+				})
 				writeAnthropicError(w, serr.Error(), "server_error", http.StatusBadGateway)
 				return
 			}
@@ -106,10 +133,12 @@ func AnthropicMessagesHandler(d Dependencies) http.HandlerFunc {
 
 			flusher, _ := w.(http.Flusher)
 			buf := make([]byte, 32*1024)
+			streamSuccess := true
 			for {
 				n, readErr := stream.Read(buf)
 				if n > 0 {
 					if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+						streamSuccess = false
 						break
 					}
 					if flusher != nil {
@@ -117,19 +146,43 @@ func AnthropicMessagesHandler(d Dependencies) http.HandlerFunc {
 					}
 				}
 				if readErr != nil {
+					if readErr != io.EOF {
+						streamSuccess = false
+					}
 					break
 				}
 			}
+			latencyMs := time.Since(start).Milliseconds()
+			httpStatus := http.StatusOK
+			errClass := ""
+			if !streamSuccess {
+				httpStatus = http.StatusBadGateway
+				errClass = "stream_error"
+			}
+			recordObservability(d, observeParams{
+				Ctx:        r.Context(),
+				ModelID:    resolvedModel,
+				ProviderID: providerID,
+				Mode:       "passthrough",
+				LatencyMs:  latencyMs,
+				Success:    streamSuccess,
+				ErrorClass: errClass,
+				RequestID:  reqID,
+				APIKeyID:   apiKeyID,
+				APIKeyName: apiKeyName,
+				HTTPStatus: httpStatus,
+				AliasFrom:  aliasFrom,
+			})
 			slog.Debug("anthropic passthrough: stream done",
 				slog.String("request_id", reqID),
 				slog.String("model", peek.Model),
-				slog.Int64("latency_ms", time.Since(start).Milliseconds()),
+				slog.Int64("latency_ms", latencyMs),
 			)
 			return
 		}
 
 		// Non-streaming path.
-		respBody, statusCode, ferr := sender.ForwardRaw(reqCtx, body)
+		respBody, statusCode, respHeaders, ferr := sender.ForwardRaw(reqCtx, body)
 		latencyMs := time.Since(start).Milliseconds()
 
 		if ferr != nil {
@@ -139,6 +192,21 @@ func AnthropicMessagesHandler(d Dependencies) http.HandlerFunc {
 				slog.String("error", ferr.Error()),
 				slog.Int64("latency_ms", latencyMs),
 			)
+			recordObservability(d, observeParams{
+				Ctx:        r.Context(),
+				ModelID:    resolvedModel,
+				ProviderID: providerID,
+				Mode:       "passthrough",
+				LatencyMs:  latencyMs,
+				Success:    false,
+				ErrorClass: "upstream_error",
+				ErrorMsg:   ferr.Error(),
+				RequestID:  reqID,
+				APIKeyID:   apiKeyID,
+				APIKeyName: apiKeyName,
+				HTTPStatus: http.StatusBadGateway,
+				AliasFrom:  aliasFrom,
+			})
 			writeAnthropicError(w, ferr.Error(), "server_error", http.StatusBadGateway)
 			return
 		}
@@ -150,10 +218,46 @@ func AnthropicMessagesHandler(d Dependencies) http.HandlerFunc {
 			slog.Int64("latency_ms", latencyMs),
 		)
 
+		// Extract cache signal from both response body (Anthropic-format JSON
+		// usage block, prompt cache fields) and upstream response headers
+		// (anthropic-cache-control, x-cache, cf-cache-status, x-nvidia-cached).
+		// Body wins when both report — body is the authoritative provider source.
+		usage := extractUsage(respBody)
+		usage = mergeUsage(usage, extractCacheFromHeaders(respHeaders))
+
+		recordObservability(d, observeParams{
+			Ctx:          r.Context(),
+			ModelID:      resolvedModel,
+			ProviderID:   providerID,
+			Mode:         "passthrough",
+			LatencyMs:    latencyMs,
+			Success:      statusCode >= 200 && statusCode < 400,
+			RequestID:    reqID,
+			APIKeyID:     apiKeyID,
+			APIKeyName:   apiKeyName,
+			InputTokens:  usage.InputTokens,
+			OutputTokens: usage.OutputTokens,
+			HTTPStatus:   statusCode,
+			AliasFrom:    aliasFrom,
+			CacheHit:     usage.CacheHit,
+			CacheMiss:    usage.CacheMiss,
+			CacheSource:  usage.CacheSource,
+		})
+
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Negotiated-Model", resolvedModel)
 		if aliasFrom != "" {
 			w.Header().Set("X-Alias-From", aliasFrom)
+		}
+		// Surface upstream cache hint on the client response so jcode and other
+		// callers can warn the user when the cold-start cost was paid.
+		if usage.CacheHit {
+			w.Header().Set("X-Cache-Status", "hit")
+		} else if usage.CacheMiss {
+			w.Header().Set("X-Cache-Status", "miss")
+		}
+		if usage.CacheSource != "" {
+			w.Header().Set("X-Cache-Source", usage.CacheSource)
 		}
 		w.WriteHeader(statusCode)
 		_, _ = w.Write(respBody)
