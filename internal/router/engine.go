@@ -203,6 +203,58 @@ func (e *Engine) ResolveModelHint(req *Request) string {
 	return e.resolveAlias(req)
 }
 
+// MaxAliasCardinality caps the number of distinct alias label values that the
+// cache counters will emit. The label set is bounded at MaxAliasCardinality
+// configured-alias names plus the sentinels "_none" (no alias applied) and
+// "_other" (anything else: wildcards, ad-hoc model IDs, unconfigured aliases).
+const MaxAliasCardinality = 64
+
+// NormalizeAliasLabel returns a bounded label value for the cache counters.
+// Only configured aliases survive as their own label; everything else collapses
+// into "_none" (empty) or "_other" (anything not registered). When more than
+// MaxAliasCardinality aliases are configured, names beyond the cap also fold
+// into "_other" — guarantees the Prometheus label space cannot grow without
+// bound through pass-through model IDs used as aliases.
+func (e *Engine) NormalizeAliasLabel(alias string) string {
+	if e == nil || alias == "" {
+		if alias == "" {
+			return "_none"
+		}
+		return "_other"
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.aliases == nil {
+		return "_other"
+	}
+	names := make([]string, 0, len(e.aliases.aliases))
+	for name := range e.aliases.aliases {
+		names = append(names, name)
+	}
+	// Stable ordering so the same alias keeps the same admittance decision
+	// across restarts even when the map iteration order changes.
+	sortStrings(names)
+	limit := MaxAliasCardinality
+	if len(names) < limit {
+		limit = len(names)
+	}
+	for i := 0; i < limit; i++ {
+		if names[i] == alias {
+			return alias
+		}
+	}
+	return "_other"
+}
+
+// sortStrings is an inlined sort to avoid pulling in "sort" just for this.
+func sortStrings(a []string) {
+	for i := 1; i < len(a); i++ {
+		for j := i; j > 0 && a[j-1] > a[j]; j-- {
+			a[j-1], a[j] = a[j], a[j-1]
+		}
+	}
+}
+
 func (e *Engine) resolveDefaultWildcard(req *Request) string {
 	e.mu.Lock()
 	defer e.mu.Unlock()

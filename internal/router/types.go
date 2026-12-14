@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
 	"strings"
 )
 
@@ -12,7 +13,7 @@ import (
 // through router.Request. Used by the Anthropic passthrough proxy endpoint.
 type AnthropicRawSender interface {
 	Sender
-	ForwardRaw(ctx context.Context, body []byte) ([]byte, int, error)
+	ForwardRaw(ctx context.Context, body []byte) ([]byte, int, http.Header, error)
 	// ForwardRawStream forwards a raw Anthropic-format request body and returns
 	// the upstream response body for streaming (SSE) consumption. The caller
 	// is responsible for closing the returned ReadCloser.
