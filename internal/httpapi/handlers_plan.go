@@ -236,6 +236,9 @@ func PlanHandler(d Dependencies) http.HandlerFunc {
 				InputTokens:     usage.InputTokens,
 				OutputTokens:    usage.OutputTokens,
 				HTTPStatus:      http.StatusOK,
+				CacheHit:        usage.CacheHit,
+				CacheMiss:       usage.CacheMiss,
+				CacheSource:     usage.CacheSource,
 			})
 		}
 

@@ -143,6 +143,7 @@ func NewServer(cfg Config) (*Server, error) {
 		MaxHedgedProviders:   cfg.MaxHedgedProviders,
 	})
 	eng.SetSkipRecorder(m)
+	eng.SetCacheRecorder(m)
 
 	// Open store.
 	db, err := store.NewSQLite(cfg.DBDSN)

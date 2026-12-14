@@ -73,6 +73,16 @@ type SkipRecorder interface {
 	RecordProviderSkip(providerID string, reason string)
 }
 
+// CacheRecorder receives a notification each time a cache hit or miss is
+// detected for a given alias. Implemented by the metrics registry to count
+// per-alias cache efficiency. The alias label is the original alias name
+// (from Decision.AliasFrom), or "_none" when no alias was in play. The source
+// label indicates where the cache signal was observed (e.g. "anthropic",
+// "openai", "upstream_header").
+type CacheRecorder interface {
+	RecordCache(alias string, hit bool, source string)
+}
+
 // StatsProvider optionally extends HealthChecker with scoring data.
 type StatsProvider interface {
 	GetAvgLatencyMs(providerID string) float64
@@ -105,12 +115,13 @@ type EngineConfig struct {
 }
 
 type Engine struct {
-	cfg          EngineConfig
-	health       HealthChecker
-	bandit       *ThompsonSampler // nil = disabled
-	skipRecorder SkipRecorder
-	aliases      *AliasResolver // nil = no alias rewriting
-	wildcardRR   int
+	cfg           EngineConfig
+	health        HealthChecker
+	bandit        *ThompsonSampler // nil = disabled
+	skipRecorder  SkipRecorder
+	cacheRecorder CacheRecorder
+	aliases       *AliasResolver // nil = no alias rewriting
+	wildcardRR    int
 
 	mu       sync.RWMutex
 	models   map[string]Model
@@ -137,6 +148,57 @@ func (e *Engine) SetHealthChecker(h HealthChecker) {
 // provider is excluded from routing (e.g. health_down, budget_exceeded).
 func (e *Engine) SetSkipRecorder(sr SkipRecorder) {
 	e.skipRecorder = sr
+}
+
+// SetCacheRecorder attaches a recorder that is notified for each cache hit
+// or miss surfaced by an upstream provider response or response header.
+// When nil, cache events are not counted.
+func (e *Engine) SetCacheRecorder(cr CacheRecorder) {
+	e.cacheRecorder = cr
+}
+
+// CacheRecorder returns the attached cache recorder, or nil when none is set.
+// Exposed so handlers/observability code outside the engine can record cache
+// events on the same recorder the engine uses.
+func (e *Engine) CacheRecorder() CacheRecorder {
+	return e.cacheRecorder
+}
+
+// recordCache forwards a cache event to the recorder if one is attached.
+// alias is the raw alias name from the routing decision (may be empty); the
+// recorder is expected to map it through KnownAliasLabel for cardinality
+// containment before stamping the Prometheus label.
+func (e *Engine) recordCache(alias string, hit bool, source string) {
+	if e.cacheRecorder == nil {
+		return
+	}
+	e.cacheRecorder.RecordCache(alias, hit, source)
+}
+
+// MaxAliasCardinality caps the number of distinct alias label values that the
+// cache counters may emit. Aliases beyond this cap are bucketed into "_other".
+// The empty alias is normalized to "_none". Both special values count against
+// the cap so the total label space is at most MaxAliasCardinality + 2.
+const MaxAliasCardinality = 64
+
+// NormalizeAliasLabel returns a bounded label value for the cache counters.
+// Known aliases (registered on the alias resolver, plus the wildcard "*") map
+// to themselves; the empty string becomes "_none"; everything else collapses
+// to "_other" so unbounded user input cannot blow up label cardinality.
+func (e *Engine) NormalizeAliasLabel(alias string) string {
+	alias = strings.TrimSpace(alias)
+	if alias == "" {
+		return "_none"
+	}
+	if alias == WildcardModelHint {
+		return WildcardModelHint
+	}
+	if e.aliases != nil {
+		if _, ok := e.aliases.Get(alias); ok {
+			return alias
+		}
+	}
+	return "_other"
 }
 
 // SetBanditPolicy attaches a Thompson Sampling policy for RL-based routing.

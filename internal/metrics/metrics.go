@@ -36,6 +36,14 @@ type Registry struct {
 
 	// Heartbeat counter incremented every heartbeat interval.
 	HeartbeatTotal prometheus.Counter
+
+	// Cache hit/miss counters per alias and source for observability on
+	// upstream prompt cache efficiency (e.g. Anthropic prompt caching, OpenAI
+	// context caching, response header cache signals). Alias labels are bounded
+	// through engine.NormalizeAliasLabel; see MaxAliasCardinality in the router
+	// package for the cardinality cap contract.
+	CacheHitTotal  *prometheus.CounterVec
+	CacheMissTotal *prometheus.CounterVec
 }
 
 func New() *Registry {
@@ -99,12 +107,20 @@ func New() *Registry {
 			Name: "tokenhub_heartbeat_total",
 			Help: "Heartbeat counter incremented every heartbeat interval",
 		}),
+		CacheHitTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "tokenhub_cache_hit_total",
+			Help: "Total upstream cache hits, by alias and source",
+		}, []string{"alias", "source"}),
+		CacheMissTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "tokenhub_cache_miss_total",
+			Help: "Total upstream cache misses, by alias and source",
+		}, []string{"alias", "source"}),
 	}
 	reg.MustRegister(
 		m.RequestsTotal, m.RequestLatency, m.CostUSD, m.TokensTotal,
 		m.RateLimitedTotal, m.AdminRateLimitedTotal, m.TemporalUp, m.TemporalCircuitState, m.TemporalFallbackTotal,
 		m.ProviderHealthState, m.RequestErrorsByStatus, m.ProviderSkipsTotal,
-		m.StoreDroppedTotal, m.HeartbeatTotal,
+		m.StoreDroppedTotal, m.HeartbeatTotal, m.CacheHitTotal, m.CacheMissTotal,
 	)
 	return m
 }
@@ -112,6 +128,16 @@ func New() *Registry {
 // RecordProviderSkip implements router.SkipRecorder.
 func (m *Registry) RecordProviderSkip(providerID string, reason string) {
 	m.ProviderSkipsTotal.WithLabelValues(providerID, reason).Inc()
+}
+
+// RecordCache implements router.CacheRecorder. The alias label has already
+// been normalized through engine.NormalizeAliasLabel (bounded cardinality).
+func (m *Registry) RecordCache(alias string, hit bool, source string) {
+	if hit {
+		m.CacheHitTotal.WithLabelValues(alias, source).Inc()
+	} else {
+		m.CacheMissTotal.WithLabelValues(alias, source).Inc()
+	}
 }
 
 func (m *Registry) Handler() http.Handler {

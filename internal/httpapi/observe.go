@@ -19,11 +19,20 @@ import (
 type tokenUsage struct {
 	InputTokens  int
 	OutputTokens int
+	CacheHit     bool
+	CacheMiss    bool
+	CacheSource  string
 }
 
 // extractUsage parses token usage from a raw provider response. It supports
 // both OpenAI format (usage.prompt_tokens/completion_tokens) and Anthropic
-// format (usage.input_tokens/output_tokens).
+// format (usage.input_tokens/output_tokens). When the response carries a
+// recognizable cache-usage signal (Anthropic cache_read_input_tokens /
+// cache_creation_input_tokens, OpenAI prompt_tokens_details.cached_tokens),
+// the corresponding CacheHit / CacheMiss flags are set so the caller can
+// increment the tokenhub_cache_hit_total / tokenhub_cache_miss_total counters.
+// CacheSource identifies which provider format surfaced the signal
+// ("anthropic" or "openai") so the metrics label space stays bounded.
 func extractUsage(raw json.RawMessage) tokenUsage {
 	if len(raw) == 0 {
 		return tokenUsage{}
@@ -36,25 +45,57 @@ func extractUsage(raw json.RawMessage) tokenUsage {
 	}
 	// Try OpenAI format first.
 	var oai struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
+		PromptTokens        int `json:"prompt_tokens"`
+		CompletionTokens    int `json:"completion_tokens"`
+		PromptTokensDetails *struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details,omitempty"`
 	}
 	if json.Unmarshal(envelope.Usage, &oai) == nil && (oai.PromptTokens > 0 || oai.CompletionTokens > 0) {
-		return tokenUsage{
+		u := tokenUsage{
 			InputTokens:  oai.PromptTokens,
 			OutputTokens: oai.CompletionTokens,
 		}
+		// OpenAI only emits prompt_tokens_details for models that support
+		// context caching. Presence of the block is itself the cache signal:
+		// cached_tokens > 0 means part of the prompt hit the cache, cached_tokens
+		// == 0 means a cache-eligible request missed.
+		if oai.PromptTokensDetails != nil {
+			u.CacheSource = "openai"
+			if oai.PromptTokensDetails.CachedTokens > 0 {
+				u.CacheHit = true
+			} else {
+				u.CacheMiss = true
+			}
+		}
+		return u
 	}
 	// Try Anthropic format.
 	var ant struct {
-		InputTokens  int `json:"input_tokens"`
-		OutputTokens int `json:"output_tokens"`
+		InputTokens              int `json:"input_tokens"`
+		OutputTokens             int `json:"output_tokens"`
+		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 	}
 	if json.Unmarshal(envelope.Usage, &ant) == nil && (ant.InputTokens > 0 || ant.OutputTokens > 0) {
-		return tokenUsage{
+		u := tokenUsage{
 			InputTokens:  ant.InputTokens,
 			OutputTokens: ant.OutputTokens,
 		}
+		// Anthropic surfaces cache activity as two separate fields. A read
+		// counts as a hit; a creation (the upstream had to store the prompt
+		// because it was not cached) counts as a miss. When neither field is
+		// present (or both zero), the request did not exercise the prompt
+		// cache and no event is recorded.
+		switch {
+		case ant.CacheReadInputTokens > 0:
+			u.CacheHit = true
+			u.CacheSource = "anthropic"
+		case ant.CacheCreationInputTokens > 0:
+			u.CacheMiss = true
+			u.CacheSource = "anthropic"
+		}
+		return u
 	}
 	return tokenUsage{}
 }
@@ -119,6 +160,16 @@ type observeParams struct {
 	// Empty when no alias was applied. Recorded on the request log row so
 	// analysts can group variants under the same experiment.
 	AliasFrom string
+
+	// CacheHit / CacheMiss flag whether the upstream provider response
+	// indicated a prompt-cache hit or miss. CacheSource names the format that
+	// surfaced the signal ("anthropic", "openai", "upstream_header"). At most
+	// one of CacheHit / CacheMiss is set per request. Used to increment the
+	// tokenhub_cache_hit_total / tokenhub_cache_miss_total counters with
+	// alias label cardinality bounded by router.NormalizeAliasLabel.
+	CacheHit    bool
+	CacheMiss   bool
+	CacheSource string
 }
 
 // recordObservability writes a completed request result to all configured
@@ -150,6 +201,22 @@ func recordObservability(d Dependencies, p observeParams) {
 			}
 			if p.OutputTokens > 0 {
 				d.Metrics.TokensTotal.WithLabelValues(p.ModelID, p.ProviderID, "output").Add(float64(p.OutputTokens))
+			}
+		}
+		// Per-alias cache hit/miss counters. The alias label is normalized
+		// through the engine to keep cardinality bounded — see
+		// router.NormalizeAliasLabel and router.MaxAliasCardinality.
+		if (p.CacheHit || p.CacheMiss) && p.CacheSource != "" {
+			aliasLabel := "_none"
+			if d.Engine != nil {
+				aliasLabel = d.Engine.NormalizeAliasLabel(p.AliasFrom)
+			} else if p.AliasFrom != "" {
+				aliasLabel = "_other"
+			}
+			if p.CacheHit {
+				d.Metrics.CacheHitTotal.WithLabelValues(aliasLabel, p.CacheSource).Inc()
+			} else {
+				d.Metrics.CacheMissTotal.WithLabelValues(aliasLabel, p.CacheSource).Inc()
 			}
 		}
 	}

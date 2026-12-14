@@ -437,6 +437,9 @@ func ChatHandler(d Dependencies) http.HandlerFunc {
 				OutputTokens:    usage.OutputTokens,
 				HTTPStatus:      http.StatusOK,
 				AliasFrom:       decision.AliasFrom,
+				CacheHit:        usage.CacheHit,
+				CacheMiss:       usage.CacheMiss,
+				CacheSource:     usage.CacheSource,
 			})
 		}
 
